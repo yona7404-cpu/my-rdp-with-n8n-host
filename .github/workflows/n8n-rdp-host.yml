@@ -1,0 +1,1598 @@
+name: n8n and RDP host
+
+# Runs n8n on a GitHub Actions runner and publishes it on a stable public URL
+# with Tailscale Funnel. Each session chains into the next one.
+#
+# The same runner also serves an RDP desktop on the same tailnet node, plus the
+# Claude Code tool and the local API it talks to. Everything n8n does happens
+# first in the run, so the desktop never delays n8n coming back; the desktop
+# work is additive and non-fatal, so it can never cost an n8n session.
+# GitHub's terms forbid using Actions for anything unrelated to the repository's
+# own software; this repo exists only to run this.
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    # chain-n8n keeps working so a dispatch already in flight still lands here;
+    # chain-session is the merged name. The chain step dispatches chain-n8n.
+    types: [chain-n8n, chain-session]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: n8n-session
+  cancel-in-progress: false
+
+env:
+  TAILSCALE_EXE: 'C:\Program Files\Tailscale\tailscale.exe'
+  RCLONE_DIR: 'C:\rclone'
+  WORKSPACE_DIR: 'C:\Workspace'
+  BACKUP_REMOTE: 'gdrive:n8n-backup'
+  N8N_HOME: 'C:\Workspace\n8n'
+  N8N_BACKUP: 'C:\Workspace\n8n-backup'
+  NPM_CACHE: 'C:\npm-cache'
+  N8N_PREFIX: 'C:\Workspace\n8n-prefix'
+  N8N_TARBALL: 'C:\Workspace\n8n-prefix.tar.gz'
+  N8N_PORT: '5678'
+  SESSION_MINUTES: '300'
+  N8N_HOSTNAME: 'n8n'
+  # The desktop and the Claude Code tool share this workspace, so the two backup
+  # trees are told apart by path. Ports: 5678 n8n, 3389 RDP, 3001 local API.
+  RDP_PORT: '3389'
+  RDP_BACKUP_REMOTE: 'gdrive:rdp-backup/Workspace'
+  # Client-side encryption of both backup trees. The passphrase is the
+  # RCLONE_CRYPT_PASSWORD secret and the crypt remotes are built at run time,
+  # never stored in RCLONE_CONF. The encrypted copies live in their own Drive
+  # folders instead of being mixed into the plain ones: that is rclone's own
+  # advice for crypt ("best to configure a dedicated path for encrypted
+  # content"), and it also means no rclone command in this workflow can reach
+  # the plain trees, so nothing here can delete them.
+  BACKUP_REMOTE_ENC: 'gdrive:n8n-backup-enc'
+  RDP_BACKUP_REMOTE_ENC: 'gdrive:rdp-backup-enc/Workspace'
+  SNAPSHOT_REMOTE: 'gdrive:n8n-snapshots'
+  SNAPSHOT_REMOTE_ENC: 'gdrive:n8n-snapshots-enc'
+  # A salt, not a secret: it only stops two identical files from producing
+  # identical ciphertext. It must never change, or everything already encrypted
+  # on Drive becomes unreadable.
+  CRYPT_SALT: 'n8n-rdp-crypt-salt-v1'
+  NPM_GLOBAL: 'C:\Workspace\npm-global'
+  FREELLMAPI_PORT: '3001'
+  FREELLMAPI_ENTRY: 'C:\Workspace\freellmapi\server\dist\index.js'
+
+jobs:
+  n8n:
+    runs-on: windows-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: 0. Check required secrets
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          CRYPT_PASS: ${{ secrets.RCLONE_CRYPT_PASSWORD }}
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY))  { $missing += 'TS_AUTHKEY' }
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) { $missing += 'RCLONE_CONF' }
+          if ([string]::IsNullOrWhiteSpace($env:N8N_KEY))     { $missing += 'N8N_KEY' }
+          if ($missing.Count -gt 0) { throw "Missing repository secrets: $($missing -join ', ')" }
+          if ($env:N8N_KEY.Length -lt 24) { throw 'N8N_KEY must be at least 24 characters.' }
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty: n8n will run this one session and will not chain.'
+          }
+
+          # Where every later step reads and writes. With the passphrase secret set,
+          # all of it goes through the crypt remotes; without it the session still
+          # runs and still backs up, unencrypted, exactly as it did before.
+          if ([string]::IsNullOrWhiteSpace($env:CRYPT_PASS)) {
+            Write-Warning 'RCLONE_CRYPT_PASSWORD is empty: the Google Drive backups will NOT be encrypted this session.'
+            "CRYPT_MODE=off"                    | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "N8N_REMOTE=$env:BACKUP_REMOTE"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "RDP_REMOTE=$env:RDP_BACKUP_REMOTE" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "SNAP_REMOTE=$env:SNAPSHOT_REMOTE"  | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Host 'RCLONE_CRYPT_PASSWORD is set: the Google Drive backups will be encrypted.'
+            "CRYPT_MODE=on"                     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            'N8N_REMOTE=n8ncrypt:'              | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            'RDP_REMOTE=rdpcrypt:'              | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            'SNAP_REMOTE=snapcrypt:'            | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          # Filled in by step 2 and printed in the step summary.
+          "CRYPT_MIGRATED=not-run" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CRYPT_MIGRATED_FILES=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CRYPT_RESTORE=none"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CRYPT_RDP_RESTORE=none" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # The session length is worked out later from this, so a slow install can never
+          # push the run past its own cap and leave the chain unfired.
+          "RUN_STARTED_UTC=$((Get-Date).ToUniversalTime().ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # Windows Defender scans every file the restore and the unpack write, and on this
+          # runner that is most of the time those steps take. Exclude the folders n8n uses.
+          try {
+            Add-MpPreference -ExclusionPath $env:WORKSPACE_DIR, $env:NPM_CACHE -ErrorAction Stop
+            Write-Host "Defender exclusions added for $env:WORKSPACE_DIR and $env:NPM_CACHE."
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $($_.Exception.Message)"
+          }
+
+      - name: 1. Join the tailnet
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          CRYPT_PASS: ${{ secrets.RCLONE_CRYPT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TEMP 'tailscale-setup.exe'
+          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe' -OutFile $installer -UseBasicParsing
+          $sig = Get-AuthenticodeSignature $installer
+          if ($sig.Status -ne 'Valid') { throw "Tailscale installer signature is $($sig.Status); refusing to run it." }
+          Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
+          if (-not (Test-Path $env:TAILSCALE_EXE)) { throw "Tailscale did not install at $env:TAILSCALE_EXE" }
+
+          # Come back as the SAME node, not a new one. A new node means a new node key
+          # and a new TLS certificate for the same name, every session, and Let's
+          # Encrypt caps duplicate certificates for one name at five a week. That cap
+          # is what took the URL down: the node was connected and Funnel was on, but
+          # no certificate could be issued, so every HTTPS connection stalled at the
+          # handshake. Restoring the state folder keeps one identity, one certificate.
+          $stateDir = 'C:\ProgramData\Tailscale'
+          $savedState = Join-Path $env:WORKSPACE_DIR 'tailscale-state'
+          $haveSavedState = Test-Path (Join-Path $savedState 'server-state.conf')
+
+          # The saved identity has to be on disk BEFORE the join, and on a fresh
+          # runner the workspace is empty until the Drive restore in step 2. So fetch
+          # just this one folder first. Without this the check above is always false
+          # on a new runner, the join below always takes the auth-key path, and the
+          # session registers a new node and asks for a new certificate for the same
+          # name: the duplicate-certificate cap this whole block exists to avoid.
+          if (-not $haveSavedState -and -not [string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) {
+            try {
+              $earlyZip = Join-Path $env:TEMP 'rclone-early.zip'
+              Invoke-WebRequest -Uri 'https://downloads.rclone.org/rclone-current-windows-amd64.zip' -OutFile $earlyZip -UseBasicParsing
+              Expand-Archive -Path $earlyZip -DestinationPath $env:RCLONE_DIR -Force
+              $earlyRclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' | Select-Object -First 1).FullName
+              if (-not $earlyRclone) { throw 'rclone.exe not found after unzip.' }
+              $earlyConf = Join-Path $env:APPDATA 'rclone'
+              New-Item -ItemType Directory -Force -Path $earlyConf | Out-Null
+              Set-Content -Path (Join-Path $earlyConf 'rclone.conf') -Value $env:RCLONE_CONF -NoNewline -Encoding utf8NoBOM
+
+              # The passphrase is a secret, so the crypt remote is not in RCLONE_CONF
+              # and has to be built here, before anything reads the encrypted tree.
+              # rclone obscure is an encoding, not a hash: the same passphrase always
+              # produces the same key, which is the whole point.
+              if ($env:CRYPT_MODE -eq 'on') {
+                $obscuredPass = (& $earlyRclone obscure $env:CRYPT_PASS | Out-String).Trim()
+                $obscuredSalt = (& $earlyRclone obscure $env:CRYPT_SALT | Out-String).Trim()
+                & $earlyRclone config create n8ncrypt crypt "remote=$env:BACKUP_REMOTE_ENC" "password=$obscuredPass" "password2=$obscuredSalt" 'filename_encryption=standard' 'directory_name_encryption=true' --no-obscure 2>&1 | Out-Null
+                Write-Host "crypt remote n8ncrypt -> $env:BACKUP_REMOTE_ENC (exit $LASTEXITCODE)"
+              }
+
+              New-Item -ItemType Directory -Force -Path $savedState | Out-Null
+              # The identity lives in the encrypted tree now. Read it first, and use
+              # the plain copy only when the encrypted one has nothing yet, which is
+              # the first session after this change. Losing the identity means a new
+              # node and a new certificate for the same name, which is exactly what
+              # this whole block exists to prevent.
+              if ($env:CRYPT_MODE -eq 'on') {
+                & $earlyRclone copy "$env:N8N_REMOTE/tailscale-state" $savedState --timeout 5m
+                Write-Host "early identity fetch from the encrypted tree exit code: $LASTEXITCODE"
+              }
+              if (-not (Test-Path (Join-Path $savedState 'server-state.conf'))) {
+                if ($env:CRYPT_MODE -eq 'on') {
+                  Write-Warning 'No tailnet identity in the encrypted tree yet; reading the plain copy.'
+                }
+                & $earlyRclone copy "$env:BACKUP_REMOTE/tailscale-state" $savedState --timeout 5m
+                Write-Host "early identity fetch from the plain tree exit code: $LASTEXITCODE"
+              }
+              $haveSavedState = Test-Path (Join-Path $savedState 'server-state.conf')
+              if ($haveSavedState) {
+                Write-Host 'Fetched the saved tailnet identity from Drive.'
+              } else {
+                Write-Warning 'No saved tailnet identity on Drive yet; the join will use the auth key this session.'
+              }
+            } catch {
+              Write-Warning "Could not fetch the saved tailnet identity early: $($_.Exception.Message)"
+            }
+          }
+          if ($haveSavedState) {
+            Write-Host 'Restoring the saved tailnet identity.'
+            Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+            Copy-Item (Join-Path $savedState '*') $stateDir -Recurse -Force -ErrorAction SilentlyContinue
+            Start-Service Tailscale -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 4
+          }
+
+          if ($haveSavedState) {
+            & $env:TAILSCALE_EXE up "--hostname=$env:N8N_HOSTNAME" '--unattended' '--timeout=120s'
+          }
+          if (-not $haveSavedState -or $LASTEXITCODE -ne 0) {
+            if ($haveSavedState) {
+              Write-Warning 'The saved identity did not come back; joining with the auth key instead.'
+            }
+            & $env:TAILSCALE_EXE up "--auth-key=$env:TS_AUTHKEY" "--hostname=$env:N8N_HOSTNAME" '--unattended' '--timeout=120s'
+            if ($LASTEXITCODE -ne 0) { throw "tailscale up failed with exit code $LASTEXITCODE (check TS_AUTHKEY)." }
+          }
+          $status = & $env:TAILSCALE_EXE status --json | ConvertFrom-Json
+          $dns = $status.Self.DNSName
+          if (-not $dns) { throw 'Tailscale did not report a MagicDNS name.' }
+          $dns = $dns.TrimEnd('.')
+          "TAILSCALE_DNS=$dns" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Public address will be https://$dns"
+
+      - name: 2. Restore the n8n data from Google Drive
+        continue-on-error: true
+        shell: pwsh
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          CRYPT_PASS: ${{ secrets.RCLONE_CRYPT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "BACKUP_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          try {
+            $zip = Join-Path $env:TEMP 'rclone.zip'
+            Invoke-WebRequest -Uri 'https://downloads.rclone.org/rclone-current-windows-amd64.zip' -OutFile $zip -UseBasicParsing
+            Expand-Archive -Path $zip -DestinationPath $env:RCLONE_DIR -Force
+            $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' | Select-Object -First 1).FullName
+            if (-not $rclone) { throw 'rclone.exe not found after unzip.' }
+            New-Item -ItemType Directory -Force -Path "$env:APPDATA\rclone" | Out-Null
+            Set-Content -Path "$env:APPDATA\rclone\rclone.conf" -Value $env:RCLONE_CONF -NoNewline -Encoding utf8NoBOM
+            New-Item -ItemType Directory -Force -Path $env:WORKSPACE_DIR | Out-Null
+            New-Item -ItemType Directory -Force -Path $env:N8N_HOME | Out-Null
+            New-Item -ItemType Directory -Force -Path $env:N8N_BACKUP | Out-Null
+            New-Item -ItemType Directory -Force -Path $env:NPM_CACHE | Out-Null
+
+            # rclone.conf was just rewritten from the secret, so the crypt remotes
+            # have to be built again here. A passphrase that cannot be set up is not
+            # fatal, but it must not leave the session half-encrypted either: the
+            # plain remotes are then used for everything, and every later step is
+            # told so, so the two trees can never disagree about where this session
+            # is writing.
+            $cryptReady = $false
+            if ($env:CRYPT_MODE -eq 'on') {
+              try {
+                $obscuredPass = (& $rclone obscure $env:CRYPT_PASS | Out-String).Trim()
+                $obscuredSalt = (& $rclone obscure $env:CRYPT_SALT | Out-String).Trim()
+                if ([string]::IsNullOrWhiteSpace($obscuredPass) -or [string]::IsNullOrWhiteSpace($obscuredSalt)) {
+                  throw 'rclone obscure returned nothing.'
+                }
+                $cryptRemotes = [ordered]@{
+                  'n8ncrypt'  = $env:BACKUP_REMOTE_ENC
+                  'rdpcrypt'  = $env:RDP_BACKUP_REMOTE_ENC
+                  'snapcrypt' = $env:SNAPSHOT_REMOTE_ENC
+                }
+                foreach ($name in $cryptRemotes.Keys) {
+                  & $rclone config create $name crypt "remote=$($cryptRemotes[$name])" "password=$obscuredPass" "password2=$obscuredSalt" 'filename_encryption=standard' 'directory_name_encryption=true' --no-obscure 2>&1 | Out-Null
+                  if ($LASTEXITCODE -ne 0) { throw "rclone config create $name exited $LASTEXITCODE" }
+                  Write-Host "crypt remote $name -> $($cryptRemotes[$name])"
+                }
+                $shownConf = (& $rclone config show 2>&1 | Out-String)
+                if ($shownConf -notmatch '(?m)^\[n8ncrypt\]') { throw 'the n8ncrypt section did not make it into rclone.conf.' }
+                $cryptReady = $true
+              } catch {
+                Write-Warning "Could not set up the encrypted remote: $($_.Exception.Message)"
+              }
+            }
+            if (-not $cryptReady) {
+              if ($env:CRYPT_MODE -eq 'on') {
+                Write-Warning 'The Google Drive backups are NOT encrypted this session: falling back to the plain folders.'
+              }
+              "CRYPT_MODE=off"                    | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "N8N_REMOTE=$env:BACKUP_REMOTE"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RDP_REMOTE=$env:RDP_BACKUP_REMOTE" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SNAP_REMOTE=$env:SNAPSHOT_REMOTE"  | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              $env:CRYPT_MODE = 'off'
+              $env:N8N_REMOTE = $env:BACKUP_REMOTE
+              $env:RDP_REMOTE = $env:RDP_BACKUP_REMOTE
+              $env:SNAP_REMOTE = $env:SNAPSHOT_REMOTE
+            }
+
+            # --- One-time migration into the encrypted folders -------------------
+            # The encrypted folders start empty. This copies the plain trees into
+            # them once, through the crypt layer, which encrypts as it goes. It is
+            # deliberately best-effort: a long upload that fails must never cost the
+            # session, and it picks up where it stopped next session, because the
+            # marker below is only written once a copy has finished cleanly.
+            $migratedState = 'not-run'
+            $migratedFiles = 0
+            if ($cryptReady) {
+              try {
+                & $rclone lsjson --stat "$env:N8N_REMOTE/.encryption-migrated" 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                  $migratedState = 'already-done'
+                  Write-Host 'The encrypted folder is already marked as migrated; nothing to copy.'
+                } else {
+                  $migrateExcludes = @(
+                    '--exclude', 'n8n-prefix/**',
+                    '--exclude', 'n8n-prefix.tar.gz',
+                    '--exclude', 'tools/npm-cache/**',
+                    '--exclude', '/Profile/**',
+                    '--exclude', '/AppData/**',
+                    '--exclude', '/DotFiles/**',
+                    '--exclude', '/Registry/**'
+                  )
+                  $plainCount = 0
+                  $encBefore = 0
+                  try { $plainCount = [int]((& $rclone size $env:BACKUP_REMOTE --json @migrateExcludes 2>$null | Out-String | ConvertFrom-Json).count) } catch { }
+                  try { $encBefore  = [int]((& $rclone size $env:N8N_REMOTE --json 2>$null | Out-String | ConvertFrom-Json).count) } catch { }
+                  Write-Host "Migration: the plain tree holds $plainCount files, the encrypted tree $encBefore."
+                  # --update so a retry can never put an older file from the frozen
+                  # plain copy over a newer one in the encrypted tree.
+                  # --max-duration so a huge first upload can never eat the session or
+                  # run into the job timeout: whatever is left is copied next session.
+                  & $rclone copy $env:BACKUP_REMOTE $env:N8N_REMOTE --update --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 30m --max-duration 45m @migrateExcludes
+                  $migrateCode = $LASTEXITCODE
+                  $encAfter = 0
+                  try { $encAfter = [int]((& $rclone size $env:N8N_REMOTE --json 2>$null | Out-String | ConvertFrom-Json).count) } catch { }
+                  $migratedFiles = [Math]::Max(0, $encAfter - $encBefore)
+                  # The marker is only written when the encrypted tree now holds as
+                  # many files as the plain one: that is what makes a later session
+                  # safe to restore from it. A run that stopped early writes nothing.
+                  if ($migrateCode -eq 0 -and $encAfter -ge $plainCount) {
+                    'migrated' | Set-Content -Path (Join-Path $env:TEMP 'encryption-migrated.txt') -Encoding ascii
+                    & $rclone copyto (Join-Path $env:TEMP 'encryption-migrated.txt') "$env:N8N_REMOTE/.encryption-migrated" --timeout 5m
+                    Write-Host "Migration finished: $migratedFiles files copied, $encAfter in the encrypted tree (marker exit $LASTEXITCODE)."
+                    $migratedState = 'copied'
+                  } elseif ($migrateCode -ne 0) {
+                    Write-Warning "The migration copy exited $migrateCode after $migratedFiles files; it retries next session."
+                    $migratedState = 'failed'
+                  } else {
+                    Write-Warning "The migration copy finished but the encrypted tree holds $encAfter of $plainCount files; it retries next session."
+                    $migratedState = 'failed'
+                  }
+                }
+              } catch {
+                Write-Warning "Migration failed: $($_.Exception.Message). It retries next session."
+                $migratedState = 'failed'
+              }
+            }
+            "CRYPT_MIGRATED=$migratedState"       | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "CRYPT_MIGRATED_FILES=$migratedFiles" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+            & $rclone mkdir $env:BACKUP_REMOTE --timeout 2m
+            if ($cryptReady) { & $rclone mkdir $env:N8N_REMOTE --timeout 2m }
+
+            # Read the encrypted copy first, but only trust it when the migration
+            # marker is there: a half-finished migration would otherwise restore a
+            # half-finished n8n and hide the complete plain copy behind it. Anything
+            # empty, unfinished or unreadable falls back to the plain copy, loudly,
+            # so he gets his data instead of a blank instance.
+            $restoredFrom = 'none'
+            $encUsable = $false
+            if ($cryptReady) {
+              & $rclone lsjson --stat "$env:N8N_REMOTE/.encryption-migrated" 2>$null | Out-Null
+              $encUsable = ($LASTEXITCODE -eq 0)
+              if (-not $encUsable) {
+                Write-Warning 'The encrypted copy has not finished migrating yet; restoring the plain copy this session.'
+              }
+            }
+            if ($encUsable) {
+              & $rclone copy $env:N8N_REMOTE $env:WORKSPACE_DIR --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**' --exclude 'n8n-prefix.tar.gz' --exclude '/.encryption-migrated'
+              if ($LASTEXITCODE -eq 0) {
+                $restoredFrom = 'encrypted'
+              } else {
+                Write-Warning "Restore from the encrypted copy exited $LASTEXITCODE; falling back to the plain copy."
+              }
+            }
+            if ($restoredFrom -ne 'encrypted') {
+              & $rclone copy $env:BACKUP_REMOTE $env:WORKSPACE_DIR --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**' --exclude 'n8n-prefix.tar.gz'
+              if ($LASTEXITCODE -ne 0) { throw "Restore failed with exit code $LASTEXITCODE" }
+              $restoredFrom = 'plain'
+            }
+            if ($restoredFrom -eq 'plain' -and $env:CRYPT_MODE -eq 'on') {
+              Write-Warning 'RESTORED FROM THE PLAIN COPY: the encrypted copy was empty, unfinished or unreadable. Nothing was deleted from the plain tree.'
+            }
+
+            # Older sessions kept a copy of the npm cache in here. n8n now travels as a
+            # single tarball, so drop the cache locally and let the final sync mirror the
+            # deletion to Drive. It is the bulk of what made the restore take 20 minutes.
+            $staleCache = Join-Path $env:WORKSPACE_DIR 'tools\npm-cache'
+            if (Test-Path $staleCache) {
+              Write-Host 'Removing the old npm cache from the workspace.'
+              Remove-Item $staleCache -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            # And take it off Drive in one go. Left to the sync it would be thousands of
+            # separate deletions, which trips the periodic sync's --max-delete guard.
+            # The purge goes to whichever remote this session writes to, so once
+            # encryption is on it can never touch the plain tree.
+            & $rclone purge "$env:N8N_REMOTE/tools/npm-cache" --timeout 5m 2>$null
+            Write-Host "purge of the old remote npm cache exit code: $LASTEXITCODE"
+
+            "BACKUP_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "CRYPT_RESTORE=$restoredFrom" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Restored from Google Drive ($restoredFrom)."
+          } catch {
+            Write-Warning "Drive restore failed: $($_.Exception.Message)"
+          }
+
+      - name: 3. Install Node.js
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # n8n 2.36 and newer require Node 24. It also decides whether the native
+          # isolated-vm dependency has to be compiled: its prebuilt binaries are
+          # published per Node ABI, and the isolated-vm that n8n pulls only ships the
+          # Node 24 ABI for win32-x64. On Node 22 there is no matching prebuild, npm
+          # falls back to node-gyp, and there is no C++ toolchain on the runner, so the
+          # whole install fails. On Node 24 it downloads a binary and compiles nothing.
+          $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json'
+          $target = $index | Where-Object { $_.version -like 'v24.*' } | Select-Object -First 1
+          if (-not $target) { throw 'Could not find a Node.js 24 release.' }
+          $version = $target.version
+          $msi = Join-Path $env:TEMP "node-$version-x64.msi"
+          Invoke-WebRequest -Uri "https://nodejs.org/dist/$version/node-$version-x64.msi" -OutFile $msi -UseBasicParsing
+          Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          $node = 'C:\Program Files\nodejs\node.exe'
+          if (-not (Test-Path $node)) { throw 'Node.js did not install.' }
+          Write-Host "Node $(& $node -v) installed."
+
+      - name: 3b. Resolve the n8n version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $version = 'unknown'
+          try {
+            $version = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/n8n/latest' -TimeoutSec 30).version
+          } catch {
+            Write-Warning "Could not read the newest n8n version: $($_.Exception.Message)"
+          }
+          Write-Host "Newest n8n on npm: $version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 3c. Restore the n8n install tree from the Actions cache
+        id: n8ncache
+        # The install tree is the slowest part of the session. It used to travel as a
+        # tarball through Drive: download it, then spend four minutes unpacking. The
+        # Actions cache restores the folder directly and needs no unpacking. The key
+        # carries the version, so a new n8n release misses the exact key and falls back
+        # to the previous tree, which step 4 then upgrades in place instead of a cold
+        # install. Updates still arrive: the version is read from the registry every
+        # session, and a new one always produces a different key.
+        uses: actions/cache@v4
+        with:
+          path: C:\Workspace\n8n-prefix
+          key: n8n-${{ steps.ver.outputs.version }}
+          restore-keys: |
+            n8n-
+
+      - name: 4. Install n8n
+        # The installed tree lives in the workspace and travels as ONE file. A cold
+        # npm install is ~24 minutes; unpacking a tarball is a couple. The version is
+        # read from the registry every session so the install only runs when there is
+        # actually something newer.
+        shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $env:Path = 'C:\Program Files\nodejs;' + $env:Path
+          $env:npm_config_cache = $env:NPM_CACHE
+          $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
+          $log = 'C:\npm-install.log'
+
+          $want = $null
+          try {
+            $want = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/n8n/latest' -TimeoutSec 30).version
+            Write-Host "Newest n8n on npm: $want"
+          } catch {
+            Write-Warning "Could not read the newest n8n version: $($_.Exception.Message)"
+          }
+
+          if (-not (Test-Path $n8nCmd) -and (Test-Path $env:N8N_TARBALL)) {
+            Write-Host "Unpacking n8n from $env:N8N_TARBALL"
+            New-Item -ItemType Directory -Force -Path $env:WORKSPACE_DIR | Out-Null
+            tar -xzf $env:N8N_TARBALL -C $env:WORKSPACE_DIR
+            Write-Host "tar exit code: $LASTEXITCODE"
+          }
+
+          $have = $null
+          if (Test-Path $n8nCmd) {
+            try {
+              $have = ((& $n8nCmd --version 2>$null) | Where-Object { $_ } | Select-Object -Last 1)
+              if ($have) { $have = $have.ToString().Trim() }
+            } catch { }
+            Write-Host "Installed n8n: $have"
+          }
+
+          if ($have -and (-not $want -or $have -eq $want)) {
+            Write-Host "n8n $have is already current; skipping the install."
+            exit 0
+          }
+
+          New-Item -ItemType Directory -Force -Path $env:N8N_PREFIX | Out-Null
+          $target = if ($want) { "n8n@$want" } else { 'n8n' }
+          Write-Host "Installing $target with npm..."
+          & 'C:\Program Files\nodejs\npm.cmd' install -g $target --prefix $env:N8N_PREFIX --no-audit --fetch-retries 5 --fetch-retry-maxtimeout 120000 *>> $log
+          $code = $LASTEXITCODE
+          Write-Host "npm install exit code: $code"
+          if ($code -ne 0) {
+            Write-Host '--- last 60 lines of npm-install.log ---'
+            if (Test-Path $log) { Get-Content $log -Tail 60 | ForEach-Object { Write-Host $_ } }
+            throw "npm install failed with exit code $code"
+          }
+          if (-not (Test-Path $n8nCmd)) {
+            Write-Host "n8n.cmd was not created at $n8nCmd; contents of $env:N8N_PREFIX:"
+            Get-ChildItem $env:N8N_PREFIX -ErrorAction SilentlyContinue | Select-Object -First 30 | ForEach-Object { Write-Host $_.Name }
+            throw 'npm finished but n8n.cmd is missing.'
+          }
+
+          # Repack so the next session unpacks instead of installing again.
+          Remove-Item $env:N8N_TARBALL -Force -ErrorAction SilentlyContinue
+          tar -czf $env:N8N_TARBALL -C $env:WORKSPACE_DIR 'n8n-prefix'
+          Write-Host "tar exit code: $LASTEXITCODE"
+          if (Test-Path $env:N8N_TARBALL) {
+            Write-Host "tarball size: $([int]((Get-Item $env:N8N_TARBALL).Length / 1MB)) MB"
+          }
+          Write-Host 'n8n installed.'
+
+      - name: 4c. Save the n8n install tree to the Actions cache
+        # Deliberately here, not left to the cache action's own post step. The post
+        # step runs after step 9/12 has already dispatched the next session, so the
+        # next run starts before the cache exists and installs from scratch again.
+        if: steps.n8ncache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Workspace\n8n-prefix
+          key: n8n-${{ steps.ver.outputs.version }}
+
+      - name: 4b. Install Claude Code and start the local API
+        # Additive, and deliberately never fatal: a helper tool that will not
+        # install must not cost the n8n session or the chain. The global prefix
+        # lives in the workspace so it travels with the desktop between sessions,
+        # which is what makes the "already installed" check below do real work.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $env:Path = 'C:\Program Files\nodejs;' + $env:Path
+          $env:npm_config_cache = $env:NPM_CACHE
+          New-Item -ItemType Directory -Force -Path $env:NPM_GLOBAL | Out-Null
+
+          # Move npm's global prefix into the workspace and put it on PATH for
+          # every later step, so claude.cmd resolves without a full path.
+          & 'C:\Program Files\nodejs\npm.cmd' config set prefix $env:NPM_GLOBAL 2>&1 | Out-Null
+          $configured = ((& 'C:\Program Files\nodejs\npm.cmd' config get prefix) -join '').Trim()
+          Write-Host "npm global prefix: $configured"
+          $env:npm_config_prefix = $env:NPM_GLOBAL
+          $env:Path = "$env:NPM_GLOBAL;$env:Path"
+          $env:NPM_GLOBAL | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          $claudeCmd = Join-Path $env:NPM_GLOBAL 'claude.cmd'
+          if (Test-Path $claudeCmd) {
+            Write-Host "Claude Code is already installed at $claudeCmd."
+          } else {
+            Write-Host 'Installing @anthropic-ai/claude-code...'
+            & 'C:\Program Files\nodejs\npm.cmd' install -g '@anthropic-ai/claude-code' --prefix $env:NPM_GLOBAL --no-audit --fetch-retries 3 --fetch-retry-maxtimeout 60000 *>> 'C:\npm-claude.log'
+            Write-Host "npm install exit code: $LASTEXITCODE"
+            if (Test-Path $claudeCmd) {
+              Write-Host "Claude Code installed at $claudeCmd."
+            } else {
+              Write-Warning "claude.cmd is still missing after the install; last 40 lines of C:\npm-claude.log:"
+              if (Test-Path 'C:\npm-claude.log') { Get-Content 'C:\npm-claude.log' -Tail 40 | ForEach-Object { Write-Host $_ } }
+            }
+          }
+
+          # The local OpenAI-compatible server the desktop points Claude Code at.
+          # Started in the background with a restart loop, the same shape as n8n's.
+          "FREELLMAPI_STATE=missing" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not (Test-Path $env:FREELLMAPI_ENTRY)) {
+            Write-Warning "No local API entry point at $env:FREELLMAPI_ENTRY; not starting it."
+          } else {
+            $wrapper = Join-Path $env:TEMP 'freellmapi-runner.ps1'
+            $lines = @(
+              '$env:PORT = "3001"',
+              '$env:HOST_BIND = "127.0.0.1"',
+              '$log = "C:\Workspace\freellmapi\server.log"',
+              'function Note($text) { "[$(Get-Date -Format o)] $text" | Out-File -FilePath $log -Append -Encoding utf8 }',
+              'while ($true) {',
+              '  Note "starting the local API"',
+              '  & "C:\Program Files\nodejs\node.exe" "C:\Workspace\freellmapi\server\dist\index.js" *>> $log',
+              '  Note "the local API exited; restarting in 10s"',
+              '  Start-Sleep -Seconds 10',
+              '}'
+            )
+            Set-Content -Path $wrapper -Value ($lines -join "`n") -Encoding utf8
+            Start-Process -FilePath 'pwsh.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`"" -WindowStyle Hidden
+            Write-Host 'Local API runner started in the background.'
+
+            $state = 'down'
+            foreach ($path in @('/api/health', '/health', '/')) {
+              $ok = $false
+              for ($i = 0; $i -lt 10; $i++) {
+                try {
+                  $r = Invoke-WebRequest -Uri "http://127.0.0.1:$env:FREELLMAPI_PORT$path" -UseBasicParsing -TimeoutSec 5
+                  if ($r.StatusCode -lt 500) { $ok = $true; break }
+                } catch { }
+                Start-Sleep -Seconds 3
+              }
+              if ($ok) { $state = "up:$path"; break }
+            }
+            Write-Host "local API state: $state"
+            "FREELLMAPI_STATE=$state" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            if ($state -eq 'down') {
+              $apiLog = 'C:\Workspace\freellmapi\server.log'
+              if (Test-Path $apiLog) {
+                Write-Host '--- last 40 lines of the local API log ---'
+                Get-Content $apiLog -Tail 40 | ForEach-Object { Write-Host $_ }
+              } else {
+                Write-Host 'The local API never wrote a log at all.'
+              }
+            }
+          }
+
+      - name: 5. Start n8n in the background
+        shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "SESSION_STARTED=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # The child process inherits these, so n8n keeps the same encryption key
+          # every session and can still decrypt the saved credentials.
+          $env:Path = 'C:\Program Files\nodejs;' + $env:Path
+          $env:npm_config_cache = $env:NPM_CACHE
+          $env:N8N_USER_FOLDER = $env:N8N_HOME
+          $env:N8N_ENCRYPTION_KEY = $env:N8N_KEY
+          $env:N8N_PROTOCOL = 'https'
+          $env:N8N_HOST = $env:TAILSCALE_DNS
+          $env:N8N_EDITOR_BASE_URL = "https://$env:TAILSCALE_DNS/"
+          $env:WEBHOOK_URL = "https://$env:TAILSCALE_DNS/"
+          # Off on purpose. With a secure cookie the browser refuses to send it over
+          # http, so the plain-HTTP tailnet URL would load the editor but never keep
+          # a login, which defeats the point of having a fallback that works when the
+          # certificate is unavailable. Nothing is exposed by this: the public side is
+          # still https only, and every connection inside the tailnet is already
+          # encrypted by WireGuard before the cookie is written.
+          $env:N8N_SECURE_COOKIE = 'false'
+          $env:N8N_DIAGNOSTICS_ENABLED = 'false'
+          $env:GENERIC_TIMEZONE = 'Africa/Cairo'
+
+          $lines = @(
+            '$ErrorActionPreference = "Continue"',
+            '$log = Join-Path $env:N8N_HOME "n8n-runner.log"',
+            'function Note($text) { "[$(Get-Date -Format o)] $text" | Out-File -FilePath $log -Append -Encoding utf8 }',
+            '$n8nCmd = Join-Path $env:N8N_PREFIX "n8n.cmd"',
+            'while ($true) {',
+            '  Note "starting n8n"',
+            '  & $n8nCmd start *>> $log',
+            '  Note "n8n exited; restarting in 15s"',
+            '  Start-Sleep -Seconds 15',
+            '}'
+          )
+          $runner = Join-Path $env:TEMP 'n8n-runner.ps1'
+          Set-Content -Path $runner -Value ($lines -join "`n") -Encoding utf8
+          Start-Process -FilePath 'pwsh.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$runner`"" -WindowStyle Hidden
+          Write-Host 'n8n runner started in the background.'
+
+      - name: 6. Wait for n8n, claim the owner, then publish it with Funnel
+        shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          N8N_OWNER_EMAIL: ${{ secrets.N8N_OWNER_EMAIL }}
+          N8N_OWNER_PASSWORD: ${{ secrets.N8N_OWNER_PASSWORD }}
+          N8N_OWNER_FIRST: ${{ secrets.N8N_OWNER_FIRST }}
+          N8N_OWNER_LAST: ${{ secrets.N8N_OWNER_LAST }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:5678/healthz' -UseBasicParsing -TimeoutSec 5
+              if ($r.StatusCode -eq 200) { $ready = $true; break }
+            } catch { }
+            Start-Sleep -Seconds 10
+          }
+
+          $backup = 'BROKEN'
+          if ($env:BACKUP_OK -eq 'true') { $backup = 'on' }
+
+          # The three lines the summary owes: encryption, migration, restore.
+          if ($env:CRYPT_MODE -eq 'on') {
+            $encryptionLine = 'on - both backup trees are encrypted before they leave this machine'
+          } else {
+            $encryptionLine = 'OFF - RCLONE_CRYPT_PASSWORD is empty, the Drive copies are readable'
+          }
+          switch ($env:CRYPT_MIGRATED) {
+            'copied'       { $migrationLine = "ran, $($env:CRYPT_MIGRATED_FILES) files copied into the encrypted folder" }
+            'already-done' { $migrationLine = 'not needed, the encrypted folder was already migrated' }
+            'failed'       { $migrationLine = "FAILED after $($env:CRYPT_MIGRATED_FILES) files - it retries next session" }
+            default        { $migrationLine = 'did not run' }
+          }
+          if ($env:CRYPT_RESTORE -eq 'encrypted') {
+            $restoreLine = 'from the encrypted copy'
+          } elseif ($env:CRYPT_RESTORE -eq 'plain' -and $env:CRYPT_MODE -eq 'on') {
+            $restoreLine = 'FELL BACK to the plain copy - the encrypted copy was empty, unfinished or unreadable'
+          } elseif ($env:CRYPT_RESTORE -eq 'plain') {
+            $restoreLine = 'from the plain copy (encryption is off)'
+          } else {
+            $restoreLine = 'nothing restored'
+          }
+          switch ($env:CRYPT_RDP_RESTORE) {
+            'encrypted' { $rdpTreeLine = 'restored from the encrypted copy' }
+            'plain'     { $rdpTreeLine = 'restored from the plain copy' }
+            default     { $rdpTreeLine = 'not restored' }
+          }
+
+          if (-not $ready) {
+            Write-Warning 'n8n did not answer within 10 minutes.'
+            $logPath = Join-Path $env:N8N_HOME 'n8n-runner.log'
+            if (Test-Path $logPath) {
+              Write-Host '--- last 100 lines of n8n-runner.log ---'
+              Get-Content $logPath -Tail 100 | ForEach-Object { Write-Host $_ }
+              Write-Host '--- end of log ---'
+            } else {
+              Write-Host 'The runner never wrote a log at all.'
+            }
+            "N8N_STATUS=not-ready" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "N8N_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            @(
+              '## n8n',
+              '',
+              '- Status: NOT RUNNING (log is printed in step 5)',
+              "- Backups: $backup",
+              "- Encryption: $encryptionLine",
+              "- Migration: $migrationLine",
+              "- Restore: $restoreLine"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            # Fail here on purpose: a green run that silently wasted five hours and
+            # then chained into another broken one is worse than a red run.
+            exit 1
+          }
+
+          # Claim the instance owner before publishing anything. n8n's setup page
+          # lets whoever reaches it first create the owner account, so an
+          # unclaimed instance must never go public. POST /rest/owner/setup is the
+          # supported way to claim it (it is skipAuth), and its answer is also the
+          # only reliable test of whether an owner already exists: n8n replies
+          # "Instance owner already setup" when one does.
+          #
+          # This replaces the old check, which read /rest/settings (gone in n8n 2.x)
+          # and then counted rows in the user table. A fresh database always holds
+          # one shell owner row, so counting rows proved nothing, and the sqlite
+          # probe failed silently often enough that a claimed instance was treated
+          # as unclaimed for a whole session.
+          $ownerState = 'unknown'
+          $ownerEmail = $env:N8N_OWNER_EMAIL
+          $ownerPass = $env:N8N_OWNER_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($ownerEmail) -or [string]::IsNullOrWhiteSpace($ownerPass)) {
+            Write-Warning 'N8N_OWNER_EMAIL or N8N_OWNER_PASSWORD is empty, so the owner cannot be claimed automatically.'
+            $ownerState = 'no-secrets'
+          } else {
+            $firstName = $env:N8N_OWNER_FIRST
+            if ([string]::IsNullOrWhiteSpace($firstName)) { $firstName = 'Yuki' }
+            $lastName = $env:N8N_OWNER_LAST
+            if ([string]::IsNullOrWhiteSpace($lastName)) { $lastName = 'Owner' }
+            $body = @{
+              email     = $ownerEmail
+              firstName = $firstName
+              lastName  = $lastName
+              password  = $ownerPass
+            } | ConvertTo-Json -Compress
+            try {
+              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:5678/rest/owner/setup' -Method Post -ContentType 'application/json; charset=utf-8' -Body $body -UseBasicParsing -TimeoutSec 60
+              if ($r.StatusCode -eq 200) {
+                $ownerState = 'claimed-now'
+                Write-Host "Owner account created for $ownerEmail."
+              }
+            } catch {
+              $detail = ''
+              try { $detail = "$($_.ErrorDetails.Message)" } catch { }
+              if ([string]::IsNullOrWhiteSpace($detail)) {
+                try { $detail = $_.Exception.Message } catch { }
+              }
+              if ($detail -match 'already') {
+                $ownerState = 'already-claimed'
+                Write-Host 'An owner account already exists on this instance.'
+              } else {
+                $ownerState = 'failed'
+                Write-Warning "Could not claim the owner: $detail"
+                # The instance may not have finished its migrations, in which case
+                # the shell owner does not exist yet and the next session will do it.
+                $lastLog = Join-Path $env:N8N_HOME 'n8n-runner.log'
+                if (Test-Path $lastLog) { Get-Content $lastLog -Tail 30 | ForEach-Object { Write-Host $_ } }
+              }
+            }
+          }
+          Write-Host "owner state: $ownerState"
+          "OWNER_STATE=$ownerState" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $ownerExists = ($ownerState -eq 'claimed-now' -or $ownerState -eq 'already-claimed')
+
+
+          if ($ownerExists) {
+            # This command can sit there for a long time when Funnel is not enabled on the
+            # tailnet, so give it a ceiling. Waiting 22 minutes on it once cost more than
+            # half the job's slack.
+            $funnelProc = Start-Process -FilePath $env:TAILSCALE_EXE -ArgumentList 'funnel', '--bg', '--yes', '5678' -NoNewWindow -PassThru
+            if (-not $funnelProc.WaitForExit(120000)) {
+              try { $funnelProc.Kill() } catch { }
+              Write-Warning 'funnel did not finish within 2 minutes; stopped waiting.'
+              $funnelCode = 1
+            } else {
+              $funnelCode = $funnelProc.ExitCode
+            }
+            Write-Host "funnel exit code: $funnelCode"
+            if ($funnelCode -eq 0) {
+              $public = "https://$env:TAILSCALE_DNS"
+              $status = 'public'
+              Write-Host "n8n is public at $public"
+            } else {
+              # Funnel can fail for reasons only the tailnet owner can fix, usually
+              # because Funnel is not enabled for the tailnet. Fall back to serve so
+              # the instance is still reachable from his own devices instead of
+              # being published nowhere at all.
+              Write-Warning "Funnel failed with exit code $funnelCode. Falling back to the tailnet."
+              & $env:TAILSCALE_EXE serve --bg 5678
+              Write-Host "serve exit code: $LASTEXITCODE"
+              $public = "https://$env:TAILSCALE_DNS (tailnet only - Funnel is not enabled on the tailnet)"
+              $status = 'tailnet-only'
+            }
+          } else {
+            & $env:TAILSCALE_EXE serve --bg 5678
+            Write-Host "serve exit code: $LASTEXITCODE"
+            $public = "https://$env:TAILSCALE_DNS (tailnet only - no owner account: $ownerState)"
+            $status = 'tailnet-only'
+            Write-Warning "Not publishing publicly because the owner could not be confirmed ($ownerState)."
+            Write-Host 'Set the N8N_OWNER_EMAIL and N8N_OWNER_PASSWORD repository secrets so the run can claim the instance itself.'
+          }
+
+          # A second way in that needs no certificate at all. Funnel and serve both
+          # answer on 443 with a TLS certificate issued for this name; when that
+          # certificate cannot be issued, every HTTPS connection stalls at the
+          # handshake and the instance is effectively down. Plain HTTP on port 80
+          # inside the tailnet needs no certificate, and Tailscale already encrypts
+          # every packet between tailnet devices, so nothing is exposed by using it.
+          # This runs every session, never touches Funnel on 443, and must never
+          # fail the step: a missing fallback is bad, a red step here is worse.
+          $tailnetUrl = "http://$env:TAILSCALE_DNS"
+          $tailnetNote = ''
+          try {
+            & $env:TAILSCALE_EXE serve --bg --http=80 5678
+            $httpServeCode = $LASTEXITCODE
+            Write-Host "tailnet http serve exit code: $httpServeCode"
+            if ($httpServeCode -ne 0) {
+              $tailnetNote = ' (serve --http=80 failed this session)'
+              Write-Warning "tailscale serve --http=80 exited $httpServeCode; the tailnet HTTP URL may not answer."
+            }
+          } catch {
+            $tailnetNote = ' (serve --http=80 threw this session)'
+            Write-Warning "tailscale serve --http=80 failed: $($_.Exception.Message)"
+          }
+
+          "N8N_STATUS=$status" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "N8N_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $chain = 'on'
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) { $chain = 'OFF - GH_PAT is empty' }
+
+          @(
+            '## n8n',
+            '',
+            "- Public URL: $public",
+            "- Tailnet URL (plain HTTP, no certificate): $tailnetUrl$tailnetNote",
+            "- Owner account: $ownerState",
+            "- Backups: $backup",
+            "- Encryption: $encryptionLine",
+            "- Migration: $migrationLine",
+            "- Restore: $restoreLine",
+            "- RDP tree: $rdpTreeLine",
+            "- Chain to the next session: $chain",
+            '- The session ends in about 4h40m.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 6a. Enable RDP and create the session user
+        # Runs after n8n is published, so the desktop never delays n8n coming
+        # back. Never fatal either: if the desktop cannot be set up, n8n must
+        # still run this session and still chain into the next one.
+        continue-on-error: true
+        shell: pwsh
+        env:
+          RDP_USER: ${{ secrets.RDP_USER }}
+          RDP_PASS: ${{ secrets.RDP_PASS }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "RDP_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ([string]::IsNullOrWhiteSpace($env:RDP_USER) -or [string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            Write-Warning 'RDP_USER or RDP_PASS is empty, so no desktop was set up. n8n is unaffected.'
+            exit 0
+          }
+
+          # Disposable runner: relax the local password policy so Windows stops
+          # rejecting passwords that are short or share characters with the user name.
+          $inf = Join-Path $env:TEMP 'secpol.inf'
+          $db = Join-Path $env:TEMP 'secpol.sdb'
+          & secedit /export /cfg $inf | Out-Null
+          (Get-Content $inf) -replace 'PasswordComplexity = 1', 'PasswordComplexity = 0' `
+                            -replace 'MinimumPasswordLength = \d+', 'MinimumPasswordLength = 0' |
+            Set-Content -Path $inf -Encoding unicode
+          & secedit /configure /db $db /cfg $inf /areas SECURITYPOLICY | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not relax the local password policy.' }
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Type DWord
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1 -Type DWord
+
+          # Answer RDP only over the tailnet, never on the runner's public
+          # interface. 3389 is a separate port from n8n's 5678, and Funnel only
+          # ever publishes 5678, so the desktop never becomes public.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+          if (-not (Get-NetFirewallRule -DisplayName 'RDP via Tailscale' -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName 'RDP via Tailscale' -Direction Inbound -Protocol TCP `
+              -LocalPort $env:RDP_PORT -RemoteAddress 100.64.0.0/10 -Action Allow -Profile Any | Out-Null
+          }
+
+          $secure = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          if (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $env:RDP_USER -Password $secure
+          } else {
+            New-LocalUser -Name $env:RDP_USER -Password $secure -FullName 'RDP User' -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Administrators' -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          $inRdp = Get-LocalGroupMember -Group 'Remote Desktop Users' -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Name -like "*\$($env:RDP_USER)" }
+          if (-not $inRdp) { throw "$env:RDP_USER is not in Remote Desktop Users." }
+
+          Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 5
+          if (-not (Get-NetTCPConnection -LocalPort $env:RDP_PORT -State Listen -ErrorAction SilentlyContinue)) {
+            throw "Nothing is listening on TCP $env:RDP_PORT after enabling RDP."
+          }
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          "RDP_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RDP is listening on $env:RDP_PORT for $env:RDP_USER."
+
+      - name: 6b. Restore the RDP data and the profile, link its folders
+        # Runs after n8n is published, so none of the desktop work delays n8n
+        # coming back up. Never fatal: a profile that refuses to initialise must
+        # still leave him a desktop and a running n8n.
+        continue-on-error: true
+        shell: pwsh
+        env:
+          RDP_USER: ${{ secrets.RDP_USER }}
+          RDP_PASS: ${{ secrets.RDP_PASS }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "PROFILE_OK=false"    | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_BACKUP_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($env:RDP_OK -ne 'true') {
+            Write-Warning 'RDP was not enabled, so the profile was not restored and the RDP tree is not backed up this session.'
+            exit 0
+          }
+
+          # The RDP tree, layout unchanged: gdrive:rdp-backup/Workspace, exactly as
+          # the RDP workflow kept it, read through its encrypted copy when there is
+          # one. Its excludes are its own and stay separate
+          # from the n8n restore's. The tailnet identity is left out here on
+          # purpose: the n8n restore already brings the only copy. --update because
+          # the n8n restore has already written into the same folder, so a stale
+          # copy in this tree must never overwrite a file the n8n tree restored
+          # more recently.
+          $rclone = $null
+          if ($env:BACKUP_OK -eq 'true') {
+            $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if ($rclone) {
+            $rdpRestoreExcludes = @(
+              '--exclude', '/n8n/**',
+              '--exclude', '/n8n-backup/**',
+              '--exclude', '/n8n-prefix/**',
+              '--exclude', '/n8n-prefix.tar.gz',
+              '--exclude', '/tailscale-state/**'
+            )
+            try {
+              & $rclone mkdir $env:RDP_REMOTE --timeout 2m
+              if ($LASTEXITCODE -ne 0) { throw "rclone cannot reach $env:RDP_REMOTE." }
+
+              # The encrypted tree first; the plain tree only as the fallback for the
+              # first session after the change, when nothing is encrypted there yet.
+              $rdpSources = @()
+              if ($env:CRYPT_MODE -eq 'on') { $rdpSources += $env:RDP_REMOTE }
+              $rdpSources += $env:RDP_BACKUP_REMOTE
+              $rdpRestored = $false
+              foreach ($src in $rdpSources) {
+                $probe = @(& $rclone lsf $src --max-depth 1 2>$null | Where-Object { $_ })
+                if ($LASTEXITCODE -ne 0 -or $probe.Count -eq 0) {
+                  if ($env:CRYPT_MODE -eq 'on' -and $src -eq $env:RDP_REMOTE) {
+                    Write-Warning 'The encrypted RDP tree is empty; falling back to the plain copy for this session.'
+                  }
+                  continue
+                }
+                & $rclone copy $src $env:WORKSPACE_DIR --update --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m @rdpRestoreExcludes
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Warning "RDP restore from $src exited $LASTEXITCODE."
+                  continue
+                }
+                if ($env:CRYPT_MODE -eq 'on' -and $src -eq $env:RDP_REMOTE) {
+                  "CRYPT_RDP_RESTORE=encrypted" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                } else {
+                  "CRYPT_RDP_RESTORE=plain" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                }
+                Write-Host "RDP data restored from $src."
+                $rdpRestored = $true
+                break
+              }
+              if (-not $rdpRestored) { Write-Warning 'No RDP backup on Drive yet; the desktop starts empty this session.' }
+              "RDP_BACKUP_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            } catch {
+              Write-Warning "RDP restore failed: $($_.Exception.Message)"
+            }
+          } else {
+            Write-Warning 'rclone is not available, so the RDP data was not restored.'
+          }
+
+          # Workspace sub-folders.
+          $dirs = @(
+            "$env:WORKSPACE_DIR\Profile\Desktop",
+            "$env:WORKSPACE_DIR\Profile\Documents",
+            "$env:WORKSPACE_DIR\Profile\Downloads",
+            "$env:WORKSPACE_DIR\AppData\Chrome",
+            "$env:WORKSPACE_DIR\AppData\Edge",
+            "$env:WORKSPACE_DIR\AppData\Firefox",
+            "$env:WORKSPACE_DIR\AppData\VSCode",
+            "$env:WORKSPACE_DIR\AppData\Claude",
+            "$env:WORKSPACE_DIR\DotFiles\.ssh",
+            "$env:WORKSPACE_DIR\Registry"
+          )
+          foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+
+          # Create the profile before the first RDP logon so the junctions
+          # below are not replaced by Windows during profile creation.
+          $userProfile = "C:\Users\$env:RDP_USER"
+          try {
+            if (-not (Test-Path $userProfile)) {
+              $seclogon = Get-Service seclogon -ErrorAction SilentlyContinue
+              if ($seclogon -and $seclogon.StartType -eq 'Disabled') { Set-Service seclogon -StartupType Manual -ErrorAction SilentlyContinue }
+              if ($seclogon -and $seclogon.Status -ne 'Running') { Start-Service seclogon -ErrorAction SilentlyContinue }
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = 'cmd.exe'
+              $psi.Arguments = '/c exit'
+              $psi.UserName = $env:RDP_USER
+              $psi.Domain = $env:COMPUTERNAME
+              $psi.Password = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+              $psi.UseShellExecute = $false
+              $psi.LoadUserProfile = $true
+              $psi.CreateNoWindow = $true
+              $p = [System.Diagnostics.Process]::Start($psi)
+              $p.WaitForExit(30000) | Out-Null
+              Start-Sleep -Seconds 3
+            }
+            if (-not (Test-Path $userProfile)) {
+              & schtasks /create /tn 'InitProfile' /tr 'cmd.exe /c exit' /sc once /st 23:59 /ru "$env:COMPUTERNAME\$env:RDP_USER" /rp $env:RDP_PASS /f 2>$null | Out-Null
+              & schtasks /run /tn 'InitProfile' 2>$null | Out-Null
+              Start-Sleep -Seconds 5
+              & schtasks /delete /tn 'InitProfile' /f 2>$null | Out-Null
+            }
+          } catch {
+            Write-Warning "Profile init failed: $($_.Exception.Message)"
+          }
+
+          # Replace a folder with a junction without following the old target.
+          function Link-Folder($target, $link) {
+            # Each folder is independent: one failure must not stop the rest.
+            try {
+              if (-not (Test-Path $target)) { New-Item -ItemType Directory -Force -Path $target | Out-Null }
+              $parent = Split-Path $link -Parent
+              if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+
+              if (Test-Path $link) {
+                # Windows ships My Music / My Pictures / My Videos as junctions; never
+                # copy through them or replace them.
+                $linkName = Split-Path $link -Leaf
+                if (@('My Music', 'My Pictures', 'My Videos') -contains $linkName) {
+                  Write-Host "Skipping protected junction: $link"
+                  return
+                }
+
+                $item = Get-Item $link -Force
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                  $item.Delete()
+                } else {
+                  foreach ($name in @('My Music', 'My Pictures', 'My Videos')) {
+                    $inner = Join-Path $link $name
+                    if (Test-Path $inner) {
+                      $innerItem = Get-Item $inner -Force -ErrorAction SilentlyContinue
+                      if ($innerItem -and ($innerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        try { $innerItem.Delete() } catch { & cmd /c rmdir /q "$inner" 2>$null }
+                      }
+                    }
+                  }
+                  & robocopy "$link" "$target" /E /XJ /XD 'My Music' 'My Pictures' 'My Videos' /R:1 /W:1 | Out-Null
+                  & cmd /c rmdir /s /q "$link" 2>$null | Out-Null
+                }
+              }
+              New-Item -ItemType Junction -Path $link -Target $target -Force | Out-Null
+              Write-Host "Linked: $link -> $target"
+            } catch {
+              Write-Warning "Could not link $link : $($_.Exception.Message)"
+            }
+          }
+
+          # Junction the folders that should survive the session.
+          try {
+            if (Test-Path $userProfile) {
+              Link-Folder "$env:WORKSPACE_DIR\Profile\Desktop"   "$userProfile\Desktop"
+              Link-Folder "$env:WORKSPACE_DIR\Profile\Documents" "$userProfile\Documents"
+              Link-Folder "$env:WORKSPACE_DIR\Profile\Downloads" "$userProfile\Downloads"
+              Link-Folder "$env:WORKSPACE_DIR\AppData\Chrome"    "$userProfile\AppData\Local\Google\Chrome\User Data"
+              Link-Folder "$env:WORKSPACE_DIR\AppData\Edge"      "$userProfile\AppData\Local\Microsoft\Edge\User Data"
+              Link-Folder "$env:WORKSPACE_DIR\AppData\Firefox"   "$userProfile\AppData\Roaming\Mozilla\Firefox\Profiles"
+              Link-Folder "$env:WORKSPACE_DIR\AppData\VSCode"    "$userProfile\AppData\Roaming\Code\User"
+              Link-Folder "$env:WORKSPACE_DIR\AppData\Claude"    "$userProfile\.claude"
+              Link-Folder "$env:WORKSPACE_DIR\DotFiles\.ssh"     "$userProfile\.ssh"
+
+              # .gitconfig is a file: copy it in (a hardlink would break the moment
+              # rclone replaces the file) and copy it back in step 8.
+              $gitSource = "$env:WORKSPACE_DIR\DotFiles\.gitconfig"
+              if ((Test-Path $gitSource) -and ((Get-Item $gitSource).Length -gt 0)) {
+                Copy-Item $gitSource "$userProfile\.gitconfig" -Force
+              }
+
+              # Restore the saved HKCU hive.
+              $regFile = "$env:WORKSPACE_DIR\Registry\RDP_USER.reg"
+              $hive = "$userProfile\NTUSER.DAT"
+              if ((Test-Path $regFile) -and (Test-Path $hive) -and ((Get-Item $regFile).Length -gt 0)) {
+                & reg load 'HKU\RDPUser' $hive 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                  & reg import $regFile 2>$null | Out-Null
+                  [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Seconds 1
+                  for ($i = 0; $i -lt 3; $i++) {
+                    & reg unload 'HKU\RDPUser' 2>$null | Out-Null
+                    if ($LASTEXITCODE -eq 0) { break }
+                    Start-Sleep -Seconds 2
+                  }
+                  Write-Host 'User registry imported.'
+                } else {
+                  Write-Warning 'Could not load the saved registry hive; continuing without it.'
+                }
+              }
+              "PROFILE_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          } catch {
+            Write-Warning "Profile linking failed: $($_.Exception.Message)"
+          }
+
+          New-Item -ItemType Directory -Force -Path 'C:\Users\Public\Desktop' | Out-Null
+          if (Test-Path 'C:\Users\Public\Desktop\MyFiles') { (Get-Item 'C:\Users\Public\Desktop\MyFiles').Delete() }
+          New-Item -ItemType Junction -Path 'C:\Users\Public\Desktop\MyFiles' -Target $env:WORKSPACE_DIR | Out-Null
+
+          # A double-click launcher for Claude Code, wired to the local API this
+          # session started. Written ASCII with CRLF so cmd.exe reads it cleanly:
+          # a UTF-8 BOM would break the first line.
+          $batPath = 'C:\Users\Public\Desktop\Claude Code.bat'
+          $bat = @(
+            '@echo off',
+            'set "PATH=C:\Workspace\npm-global;%PATH%"',
+            'set "ANTHROPIC_BASE_URL=http://127.0.0.1:3001"',
+            'set "CLAUDE_CODE_AUTO_MODE_SERVER=0"',
+            'call claude.cmd %*'
+          )
+          Set-Content -Path $batPath -Value ($bat -join "`r`n") -Encoding ascii
+          Write-Host "Wrote $batPath"
+
+      - name: 6c. Print the connection info
+        shell: pwsh
+        env:
+          RDP_USER: ${{ secrets.RDP_USER }}
+        run: |
+          $backup   = if ($env:BACKUP_OK -eq 'true')     { 'on' } else { 'BROKEN - nothing is being saved to Google Drive' }
+          $rdpBackup = if ($env:RDP_BACKUP_OK -eq 'true') { 'on' } else { 'BROKEN - nothing is being saved to Google Drive' }
+          $profile  = if ($env:PROFILE_OK -eq 'true')    { 'persisted' } else { 'NOT persisted - this session starts empty' }
+          $rdpState = if ($env:RDP_OK -eq 'true')        { "listening on $env:RDP_PORT" } else { 'NOT ENABLED - see step 6a' }
+          $apiState = if ($env:FREELLMAPI_STATE)         { $env:FREELLMAPI_STATE } else { 'unknown' }
+          Write-Host '=========================================='
+          Write-Host "n8n:         https://$env:TAILSCALE_DNS  ($env:N8N_STATUS, owner $env:OWNER_STATE)"
+          Write-Host "n8n tailnet: http://$env:TAILSCALE_DNS  (plain HTTP, no certificate - use this if the https URL stalls)"
+          Write-Host "RDP:         $env:TAILSCALE_DNS port $env:RDP_PORT  ($rdpState)"
+          Write-Host "USERNAME:    $env:RDP_USER  (type it as  .\$env:RDP_USER  so Windows picks the local account)"
+          Write-Host 'PASSWORD:    the RDP_PASS secret'
+          Write-Host "n8n BACKUP:  $backup"
+          Write-Host "RDP BACKUP:  $rdpBackup"
+          Write-Host "PROFILE:     $profile"
+          Write-Host "Claude Code: C:\Workspace\npm-global, desktop launcher, local API $apiState"
+          Write-Host 'STOP: cancel this workflow run when you are done.'
+          Write-Host '=========================================='
+          @(
+            '## Session',
+            '',
+            "- n8n: ``https://$env:TAILSCALE_DNS`` ($env:N8N_STATUS, owner $env:OWNER_STATE)",
+            "- n8n over the tailnet, plain HTTP: ``http://$env:TAILSCALE_DNS``",
+            "- RDP: ``$env:TAILSCALE_DNS`` port $env:RDP_PORT, user ``$env:RDP_USER`` ($rdpState)",
+            "- n8n backups: $backup",
+            "- RDP backups: $rdpBackup",
+            "- Profile: $profile",
+            "- Claude Code: local API $apiState"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 7. Session, with a backup every 10 minutes
+        shell: pwsh
+        # A step timeout fails this step but does NOT cancel the job, so step 8 and
+        # step 9 still run and the chain survives even if the session overruns.
+        # A job-level timeout counts as a cancellation, which is why run 5 died
+        # without chaining. 320 = 300 minutes of session plus 20 minutes of slack, and
+        # the job cap stays at 355 so an overrun still leaves room to export and chain.
+        timeout-minutes: 320
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Work out how long this session can run from the time actually left, not from a
+          # fixed number. The job dies at JOB_BUDGET_MINUTES; the last RESERVE_MINUTES are
+          # kept for the final sync and for starting the next session. On a normal day the
+          # configured SESSION_MINUTES wins and nothing changes. On a day when the install
+          # ran long, the session simply ends earlier instead of the whole chain dying.
+          $JOB_BUDGET_MINUTES = 355
+          $RESERVE_MINUTES = 25
+          $minutes = [int]$env:SESSION_MINUTES
+          try {
+            $started = [datetime]::Parse($env:RUN_STARTED_UTC, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+            $elapsed = [int]((Get-Date).ToUniversalTime() - $started).TotalMinutes
+            $available = $JOB_BUDGET_MINUTES - $elapsed - $RESERVE_MINUTES
+            Write-Host "Elapsed so far: $elapsed minutes. This session can run $available more."
+            if ($available -lt $minutes) {
+              $minutes = $available
+              Write-Warning "Shortening the session to $minutes minutes to stay inside the job budget."
+            }
+          } catch {
+            Write-Warning "Could not work out the remaining job budget; using SESSION_MINUTES."
+          }
+          if ($minutes -lt 20) {
+            Write-Warning "Only $minutes minutes left for the session. The chain will still fire, but n8n will barely be up."
+          }
+
+          $rclone = $null
+          if ($env:BACKUP_OK -eq 'true') {
+            $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+
+          # Never copy a live SQLite file. A half-written database restored next
+          # session is the one failure this whole setup exists to avoid.
+          # Everything is backed up except the live database files. Copying a SQLite
+          # file while n8n is writing to it produces a torn database, and the next
+          # session would restore that and lose the workflows and credentials it holds.
+          # The final sync at session end copies them, with n8n stopped.
+          # The RDP profile lives in this same workspace, so the n8n tree has to
+          # leave those folders out. Everything n8n owns is still copied; only the
+          # desktop's own folders and its two root files are skipped.
+          $excludes = @(
+            '--exclude', '**/*.sqlite',
+            '--exclude', '**/*.sqlite-wal',
+            '--exclude', '**/*.sqlite-shm',
+            '--exclude', '**/tools/npm-cache/**',
+            '--exclude', 'tools/npm-cache/**',
+            '--exclude', 'npm-cache/**',
+            '--exclude', 'n8n-prefix/**',
+            '--exclude', '/Profile/**',
+            '--exclude', '/AppData/**',
+            '--exclude', '/DotFiles/**',
+            '--exclude', '/Registry/**',
+            '--exclude', '/apps.json',
+            '--exclude', '/winget-import.log',
+            # The migration marker lives at the root of the encrypted tree. It is
+            # what tells a later session the encrypted copy is complete, so a sync
+            # must never delete it as a file the workspace does not have.
+            '--exclude', '/.encryption-migrated'
+          )
+
+          # The RDP tree's own excludes, kept separate from the n8n list. It
+          # carries the profile, his own files and the Claude Code install, and
+          # never the n8n program, its data or its tarball: a live SQLite file in
+          # this tree would be copied while n8n writes to it. The tailnet identity
+          # stays out too: it has one copy in the n8n tree, and a stale second copy
+          # restored over it would register a new node and a new certificate.
+          $rdpExcludes = @(
+            '--exclude', '**/Cache/**',
+            '--exclude', '**/Code Cache/**',
+            '--exclude', '**/GPUCache/**',
+            '--exclude', '**/ShaderCache/**',
+            '--exclude', '**/DawnCache/**',
+            '--exclude', '**/GrShaderCache/**',
+            '--exclude', '**/cache2/**',
+            '--exclude', '**/startupCache/**',
+            '--exclude', '**/Service Worker/CacheStorage/**',
+            '--exclude', '**/AppData/Local/Temp/**',
+            '--exclude', '**/NTUSER.DAT*',
+            '--exclude', '**/*.tmp',
+            '--exclude', '**/*.crdownload',
+            '--exclude', '/n8n/**',
+            '--exclude', '/n8n-backup/**',
+            '--exclude', '/n8n-prefix/**',
+            '--exclude', '/n8n-prefix.tar.gz',
+            '--exclude', '/tailscale-state/**'
+          )
+
+          # The old RDP guard counted every file in the workspace, which is never
+          # empty now that n8n lives in it. Count only what the RDP tree owns, so
+          # an empty profile still cannot wipe gdrive:rdp-backup.
+          function Get-RdpFileCount {
+            $paths = @(
+              (Join-Path $env:WORKSPACE_DIR 'Profile'),
+              (Join-Path $env:WORKSPACE_DIR 'AppData'),
+              (Join-Path $env:WORKSPACE_DIR 'DotFiles'),
+              (Join-Path $env:WORKSPACE_DIR 'Registry'),
+              (Join-Path $env:WORKSPACE_DIR 'npm-global'),
+              (Join-Path $env:WORKSPACE_DIR 'freellmapi')
+            )
+            $count = 0
+            foreach ($p in $paths) {
+              if (Test-Path $p) {
+                $count += (Get-ChildItem $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
+              }
+            }
+            $count += (Get-ChildItem $env:WORKSPACE_DIR -File -ErrorAction SilentlyContinue | Measure-Object).Count
+            return $count
+          }
+
+          $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
+
+          $end = (Get-Date).AddMinutes($minutes)
+          while ($true) {
+            $remaining = [int](($end - (Get-Date)).TotalSeconds)
+            if ($remaining -le 0) { break }
+            Start-Sleep -Seconds ([Math]::Min(600, $remaining))
+
+            # Export the workflows before each backup, so the frequent copy carries
+            # something worth restoring. Workflows only: exporting credentials with
+            # --backup writes them decrypted, and that must never land on Drive.
+            if (Test-Path $n8nCmd) {
+              $env:N8N_USER_FOLDER = $env:N8N_HOME
+              $env:N8N_ENCRYPTION_KEY = $env:N8N_KEY
+              & $n8nCmd export:workflow --backup --output=$env:N8N_BACKUP 2>&1 | Out-Null
+            }
+
+            if ($rclone -and $env:BACKUP_OK -eq 'true') {
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              & $rclone sync $env:WORKSPACE_DIR $env:N8N_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m @excludes
+              $code = $LASTEXITCODE
+              $sw.Stop()
+              Write-Host "Backup at $(Get-Date -Format o) took $([int]$sw.Elapsed.TotalSeconds)s, exit $code"
+              if ($code -ne 0) { Write-Warning "Backup exited $code; retrying next cycle." }
+            }
+
+            # The desktop's tree, backed up in the same cycle so there is one
+            # clock and one ten-minute promise for both services.
+            if ($rclone -and $env:RDP_BACKUP_OK -eq 'true') {
+              $rdpFiles = Get-RdpFileCount
+              if ($rdpFiles -eq 0) {
+                Write-Warning 'The profile looks empty; skipping the RDP backup so Drive is not wiped.'
+              } else {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                & $rclone sync $env:WORKSPACE_DIR $env:RDP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m @rdpExcludes
+                $code = $LASTEXITCODE
+                $sw.Stop()
+                Write-Host "RDP backup took $([int]$sw.Elapsed.TotalSeconds)s, exit $code"
+                if ($code -ne 0) { Write-Warning "RDP backup exited $code; retrying next cycle." }
+              }
+            } elseif ($rclone) {
+              Write-Warning 'Skipping the RDP backup: this session could not reach Google Drive.'
+            }
+          }
+
+      - name: 8. Stop n8n, export workflows, final sync, leave the tailnet
+        if: always()
+        shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+          RDP_USER: ${{ secrets.RDP_USER }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          # Stop the restart loop first: otherwise it brings n8n back up while the
+          # database is being copied, which is exactly the torn copy we must avoid.
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -like '*n8n-runner.ps1*') } |
+            ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch { } }
+          Start-Sleep -Seconds 3
+
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -like '*n8n*') } |
+            ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch { } }
+
+          # Do not touch the database until nothing is listening on the port.
+          for ($i = 0; $i -lt 15; $i++) {
+            $listening = Get-NetTCPConnection -LocalPort 5678 -State Listen -ErrorAction SilentlyContinue
+            if (-not $listening) { break }
+            Start-Sleep -Seconds 2
+          }
+          if (Get-NetTCPConnection -LocalPort 5678 -State Listen -ErrorAction SilentlyContinue) {
+            Write-Warning 'n8n is still listening on 5678; the database copy may be inconsistent.'
+          } else {
+            Write-Host 'n8n is stopped and port 5678 is closed.'
+          }
+
+          $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
+          if (Test-Path $n8nCmd) {
+            $env:N8N_USER_FOLDER = $env:N8N_HOME
+            $env:N8N_ENCRYPTION_KEY = $env:N8N_KEY
+            & $n8nCmd export:workflow --backup --output=$env:N8N_BACKUP 2>&1 | Out-String | Write-Host
+            Write-Host "workflow export exit code: $LASTEXITCODE"
+          }
+
+          # Take the node down and keep its identity, before the sync so the state
+          # folder is part of this session's backup. down, never logout: logout
+          # deletes the node, and with it the node key and the certificate that this
+          # whole setup now depends on.
+          if (Test-Path $env:TAILSCALE_EXE) {
+            & $env:TAILSCALE_EXE funnel reset 2>$null | Out-Null
+            & $env:TAILSCALE_EXE down 2>$null | Out-Null
+            Write-Host "tailscale down exit code: $LASTEXITCODE"
+            $savedState = Join-Path $env:WORKSPACE_DIR 'tailscale-state'
+            try {
+              Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 3
+              New-Item -ItemType Directory -Force -Path $savedState | Out-Null
+              Copy-Item 'C:\ProgramData\Tailscale\*' $savedState -Recurse -Force -ErrorAction SilentlyContinue
+              $kept = (Get-ChildItem $savedState -File -ErrorAction SilentlyContinue | Measure-Object).Count
+              Write-Host "Saved the tailnet identity ($kept files)."
+            } catch {
+              Write-Warning "Could not save the tailnet identity: $($_.Exception.Message)"
+            }
+          }
+
+          $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if ($rclone -and $env:BACKUP_OK -eq 'true') {
+            # n8n is stopped, so this copies the database too. sync also deletes
+            # anything on Drive that is no longer here, so the old copy is replaced
+            # rather than piling up. The desktop's own folders are left out: they
+            # belong to gdrive:rdp-backup, and a live SQLite file must never be
+            # copied into this tree mid-write.
+            & $rclone sync $env:WORKSPACE_DIR $env:N8N_REMOTE --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**' --exclude '/Profile/**' --exclude '/AppData/**' --exclude '/DotFiles/**' --exclude '/Registry/**' --exclude '/apps.json' --exclude '/winget-import.log' --exclude '/.encryption-migrated'
+            Write-Host "final sync exit code: $LASTEXITCODE"
+
+            # The live copy above always holds the newest state, and nothing older. That
+            # is what makes it small, but it also means a mistake is mirrored within
+            # minutes. So keep one dated snapshot per day and the last three of them.
+            # The program itself is left out: a snapshot is about his data, not the tarball.
+            $today = (Get-Date).ToString('yyyy-MM-dd')
+            # Snapshots go to the encrypted folder too. The plain snapshot folders
+            # from before this change stay where they are: nothing here deletes from
+            # the plain tree, and the date prune below only ever sees the encrypted
+            # tree, so the plain ones are his to remove.
+            $snapRoot = $env:SNAP_REMOTE
+            & $rclone copy $env:WORKSPACE_DIR "$snapRoot/$today" --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**' --exclude 'n8n-prefix.tar.gz' --exclude '/Profile/**' --exclude '/AppData/**' --exclude '/DotFiles/**' --exclude '/Registry/**' --exclude '/apps.json' --exclude '/winget-import.log'
+            Write-Host "daily snapshot $today exit code: $LASTEXITCODE"
+
+            $days = & $rclone lsf $snapRoot --dirs-only 2>$null | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2}/$' } | Sort-Object -Descending
+            foreach ($d in ($days | Select-Object -Skip 3)) {
+              $name = $d.TrimEnd('/')
+              & $rclone purge "$snapRoot/$name" 2>$null
+              Write-Host "removed old snapshot $name (exit $LASTEXITCODE)"
+            }
+          } elseif ($rclone) {
+            Write-Warning 'Skipping the final sync: this session could not reach Google Drive.'
+          }
+
+          # The desktop's own final backup. Its excludes are the RDP list again,
+          # not the n8n one: these are two separate trees on Drive. The tailnet
+          # identity stays out of it: the n8n tree carries the one copy, and a
+          # stale second copy restored over it would register a new node.
+          if ($rclone -and $env:RDP_BACKUP_OK -eq 'true') {
+            $userProfile = "C:\Users\$env:RDP_USER"
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              & winget export -o "$env:WORKSPACE_DIR\apps.json" --accept-source-agreements --disable-interactivity 2>$null | Out-Null
+              Write-Host "winget export exit code: $LASTEXITCODE"
+            }
+
+            if (Test-Path "$userProfile\.gitconfig") {
+              Copy-Item "$userProfile\.gitconfig" "$env:WORKSPACE_DIR\DotFiles\.gitconfig" -Force -ErrorAction SilentlyContinue
+            }
+
+            New-Item -ItemType Directory -Force -Path "$env:WORKSPACE_DIR\Registry" | Out-Null
+
+            # While he is logged in the hive is loaded under his SID, so export from
+            # HKU\<sid>. Loading NTUSER.DAT here would fail: the file is in use.
+            $sid = $null
+            try {
+              $sid = (New-Object System.Security.Principal.NTAccount($env:RDP_USER)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            } catch {
+              Write-Warning "Could not resolve the SID: $($_.Exception.Message)"
+            }
+            if ($sid) {
+              & reg export "HKU\$sid" "$env:WORKSPACE_DIR\Registry\RDP_USER.reg" /y 2>$null | Out-Null
+              Write-Host "reg export exit code: $LASTEXITCODE"
+              if ($LASTEXITCODE -ne 0) {
+                # He signed out, so the hive is not loaded and NTUSER.DAT is free.
+                $hive = "C:\Users\$env:RDP_USER\NTUSER.DAT"
+                if (Test-Path $hive) {
+                  Write-Host 'Live hive not loaded; trying the offline hive...'
+                  & reg load 'HKU\RDPUser' $hive 2>$null | Out-Null
+                  if ($LASTEXITCODE -eq 0) {
+                    & reg export 'HKU\RDPUser' "$env:WORKSPACE_DIR\Registry\RDP_USER.reg" /y 2>$null | Out-Null
+                    [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Seconds 1
+                    & reg unload 'HKU\RDPUser' 2>$null | Out-Null
+                    Write-Host "offline reg export exit code: $LASTEXITCODE"
+                  }
+                }
+              }
+            }
+
+            $regFile = "$env:WORKSPACE_DIR\Registry\RDP_USER.reg"
+            if (Test-Path $regFile) {
+              if ((Get-Item $regFile).Length -gt 100MB) {
+                Write-Warning 'Registry export is over 100 MB; discarding it so it is not synced.'
+                Remove-Item $regFile -Force
+              } elseif ($sid) {
+                $raw = Get-Content $regFile -Raw -ErrorAction SilentlyContinue
+                if ($raw) {
+                  $pattern = [regex]::Escape($sid)
+                  $clean = $raw -replace $pattern, 'RDPUser'
+                  Set-Content -Path $regFile -Value $clean -Encoding Unicode
+                  Write-Host 'Registry saved.'
+                }
+              }
+            }
+
+            $rdpFinalExcludes = @(
+              '--exclude', '**/Cache/**',
+              '--exclude', '**/Code Cache/**',
+              '--exclude', '**/GPUCache/**',
+              '--exclude', '**/ShaderCache/**',
+              '--exclude', '**/DawnCache/**',
+              '--exclude', '**/GrShaderCache/**',
+              '--exclude', '**/cache2/**',
+              '--exclude', '**/startupCache/**',
+              '--exclude', '**/Service Worker/CacheStorage/**',
+              '--exclude', '**/AppData/Local/Temp/**',
+              '--exclude', '**/NTUSER.DAT*',
+              '--exclude', '**/*.tmp',
+              '--exclude', '**/*.crdownload',
+              '--exclude', '/n8n/**',
+              '--exclude', '/n8n-backup/**',
+              '--exclude', '/n8n-prefix/**',
+              '--exclude', '/n8n-prefix.tar.gz',
+              '--exclude', '/tailscale-state/**'
+            )
+            $rdpFiles = 0
+            foreach ($p in @("$env:WORKSPACE_DIR\Profile", "$env:WORKSPACE_DIR\AppData", "$env:WORKSPACE_DIR\DotFiles", "$env:WORKSPACE_DIR\Registry", "$env:WORKSPACE_DIR\npm-global", "$env:WORKSPACE_DIR\freellmapi")) {
+              if (Test-Path $p) { $rdpFiles += (Get-ChildItem $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count }
+            }
+            $rdpFiles += (Get-ChildItem $env:WORKSPACE_DIR -File -ErrorAction SilentlyContinue | Measure-Object).Count
+            if ($rdpFiles -gt 0) {
+              & $rclone sync $env:WORKSPACE_DIR $env:RDP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m @rdpFinalExcludes
+              Write-Host "RDP final backup exit code: $LASTEXITCODE"
+            } else {
+              Write-Warning 'The profile is empty; skipped the RDP final sync so Drive is not wiped.'
+            }
+          } elseif ($rclone) {
+            Write-Warning 'Skipping the RDP final backup: this session could not reach Google Drive.'
+          }
+
+
+      - name: 9. Start the next session
+        if: always() && !cancelled()
+        shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SESSION_STARTED -ne 'true') {
+            Write-Host 'The session never started, so the next one was not requested.'
+            exit 0
+          }
+          if ($env:N8N_OK -ne 'true') {
+            Write-Host 'n8n never came up in this session, so the next one was not requested.'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty, so the next session was not started.'
+            exit 0
+          }
+          $headers = @{
+            Authorization = "Bearer $env:GH_PAT"
+            Accept = 'application/vnd.github+json'
+          }
+          $body = @{ event_type = 'chain-n8n' } | ConvertTo-Json -Depth 5
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" -Method Post -Headers $headers -Body $body -ContentType 'application/json'
+            Write-Host 'Started the next session.'
+          } catch {
+            Write-Warning "Could not start the next session: $($_.Exception.Message)"
+          }

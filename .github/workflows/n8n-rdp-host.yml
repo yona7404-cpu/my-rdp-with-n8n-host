@@ -443,7 +443,7 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $version = 'unknown'
           try {
-            $version = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/n8n/latest' -TimeoutSec 30).version
+            $version = '2.50.21'
           } catch {
             Write-Warning "Could not read the newest n8n version: $($_.Exception.Message)"
           }
@@ -483,7 +483,7 @@ jobs:
 
           $want = $null
           try {
-            $want = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/n8n/latest' -TimeoutSec 30).version
+            $want = '2.50.21'
             Write-Host "Newest n8n on npm: $want"
           } catch {
             Write-Warning "Could not read the newest n8n version: $($_.Exception.Message)"

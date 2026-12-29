@@ -38,7 +38,7 @@ env:
   N8N_PREFIX: 'C:\Workspace\n8n-prefix'
   N8N_TARBALL: 'C:\Workspace\n8n-prefix.tar.gz'
   N8N_PORT: '5678'
-  SESSION_MINUTES: '300'
+  SESSION_MINUTES: '310'
   N8N_HOSTNAME: 'n8n'
   # The desktop and the Claude Code tool share this workspace, so the two backup
   # trees are told apart by path. Ports: 5678 n8n, 3389 RDP, 3001 local API.
@@ -1303,6 +1303,7 @@ jobs:
               Write-Warning "Shortening the session to $minutes minutes to stay inside the job budget."
             }
           } catch {
+          $minutes = 240
             Write-Warning "Could not work out the remaining job budget; using SESSION_MINUTES."
           }
           if ($minutes -lt 20) {

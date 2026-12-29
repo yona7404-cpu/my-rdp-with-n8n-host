@@ -1291,7 +1291,7 @@ jobs:
           # configured SESSION_MINUTES wins and nothing changes. On a day when the install
           # ran long, the session simply ends earlier instead of the whole chain dying.
           $JOB_BUDGET_MINUTES = 355
-          $RESERVE_MINUTES = 25
+          $RESERVE_MINUTES = 40
           $minutes = [int]$env:SESSION_MINUTES
           try {
             $started = [datetime]::Parse($env:RUN_STARTED_UTC, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()

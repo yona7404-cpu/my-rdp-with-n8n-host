@@ -989,7 +989,18 @@ jobs:
               '--exclude', '/n8n-backup/**',
               '--exclude', '/n8n-prefix/**',
               '--exclude', '/n8n-prefix.tar.gz',
-              '--exclude', '/tailscale-state/**'
+              '--exclude', '/tailscale-state/**',
+              '--exclude', '**/Cache/**',
+              '--exclude', '**/Code Cache/**',
+              '--exclude', '**/GPUCache/**',
+              '--exclude', '**/ShaderCache/**',
+              '--exclude', '**/DawnCache/**',
+              '--exclude', '**/GrShaderCache/**',
+              '--exclude', '**/cache2/**',
+              '--exclude', '**/startupCache/**',
+              '--exclude', '**/Service Worker/CacheStorage/**',
+              '--exclude', '/AppData/Chrome/**',
+              '--exclude', '/AppData/Firefox/**'
             )
             try {
               & $rclone mkdir $env:RDP_REMOTE --timeout 2m
@@ -1180,6 +1191,64 @@ jobs:
           )
           Set-Content -Path $batPath -Value ($bat -join "`r`n") -Encoding ascii
           Write-Host "Wrote $batPath"
+
+      - name: 6e. Start the local API now that the workspace is back
+        # Step 4b starts FreeLLMAPI before the Drive restore has put the workspace
+        # back, so on any session that restores the workspace the entry point does
+        # not exist yet and the API is reported missing. Retry here, after 6b, so
+        # the state 6c prints and 6d publishes is the real one.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:FREELLMAPI_STATE -like 'up:*') {
+            Write-Host "The local API is already up ($env:FREELLMAPI_STATE)."
+            exit 0
+          }
+          if (-not (Test-Path $env:FREELLMAPI_ENTRY)) {
+            Write-Warning "No local API entry point at $env:FREELLMAPI_ENTRY; not starting it."
+            exit 0
+          }
+          $wrapper = Join-Path $env:TEMP 'freellmapi-runner.ps1'
+          $lines = @(
+            '$env:PORT = "3001"',
+            '$env:HOST_BIND = "127.0.0.1"',
+            '$log = "C:\Workspace\freellmapi\server.log"',
+            'function Note($text) { "[$(Get-Date -Format o)] $text" | Out-File -FilePath $log -Append -Encoding utf8 }',
+            'while ($true) {',
+            '  Note "starting the local API"',
+            '  & "C:\Program Files\nodejs\node.exe" "C:\Workspace\freellmapi\server\dist\index.js" *>> $log',
+            '  Note "the local API exited; restarting in 10s"',
+            '  Start-Sleep -Seconds 10',
+            '}'
+          )
+          Set-Content -Path $wrapper -Value ($lines -join "`n") -Encoding utf8
+          Start-Process -FilePath 'pwsh.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`"" -WindowStyle Hidden
+          Write-Host 'Local API runner started after the workspace restore.'
+
+          $state = 'down'
+          foreach ($path in @('/api/health', '/health', '/')) {
+            $ok = $false
+            for ($i = 0; $i -lt 10; $i++) {
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:$env:FREELLMAPI_PORT$path" -UseBasicParsing -TimeoutSec 5
+                if ($r.StatusCode -lt 500) { $ok = $true; break }
+              } catch { }
+              Start-Sleep -Seconds 3
+            }
+            if ($ok) { $state = "up:$path"; break }
+          }
+          Write-Host "local API state: $state"
+          "FREELLMAPI_STATE=$state" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($state -eq 'down') {
+            $apiLog = 'C:\Workspace\freellmapi\server.log'
+            if (Test-Path $apiLog) {
+              Write-Host '--- last 40 lines of the local API log ---'
+              Get-Content $apiLog -Tail 40 | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Host 'The local API never wrote a log at all.'
+            }
+          }
 
       - name: 6c. Print the connection info
         shell: pwsh
